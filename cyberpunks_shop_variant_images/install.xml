@@ -2,9 +2,9 @@
 <modification>
 	<name>Cyberpunks Variant Images</name>
 	<code>cyberpunks_shop_variant_images</code>
-	<version>1.4.9</version>
+	<version>1.5.0</version>
 	<author>positivecrash</author>
-	<description>Variant image mappings; product-form tab; YAML keyed by model for local↔server portability.</description>
+	<description>Variant image mappings; product-form tab; YAML keyed by model for local↔server portability; product-page sticky preview JSON.</description>
 
 	<file path="catalog/controller/startup/startup.php">
 		<operation error="skip">
@@ -13,6 +13,57 @@
 		require_once(DIR_SYSTEM . 'library/cyberpunks_shop_variant_images_storage.php');
 		CyberpunksShopVariantImagesStorage::hydrateConfig($this->registry);
 			]]></add>
+		</operation>
+	</file>
+
+	<!-- Product page: compact mappings JSON for sticky buy-bar live preview (theme #variant-image-mappings). -->
+	<file path="catalog/controller/product/product.php">
+		<operation error="skip">
+			<search><![CDATA[$data['product_id'] = (int)$this->request->get['product_id'];]]></search>
+			<add position="after"><![CDATA[
+			$data['variant_image_mappings'] = array();
+			if (!class_exists('CyberpunksShopVariantImagesStorage') && is_file(DIR_SYSTEM . 'library/cyberpunks_shop_variant_images_storage.php')) {
+				require_once(DIR_SYSTEM . 'library/cyberpunks_shop_variant_images_storage.php');
+			}
+			if (class_exists('CyberpunksShopVariantImagesStorage')) {
+				$vimg_all = $this->config->get('module_cyberpunks_variant_images_mappings');
+				if (!is_array($vimg_all) || !$vimg_all) {
+					$vimg_all = CyberpunksShopVariantImagesStorage::loadAllForConfig($this->registry);
+				}
+				if (is_array($vimg_all)) {
+					$vimg_pid = (int)$this->request->get['product_id'];
+					foreach ($vimg_all as $vimg_row) {
+						if (!is_array($vimg_row)) {
+							continue;
+						}
+						$vimg_status = isset($vimg_row['t']) ? $vimg_row['t'] : (isset($vimg_row['status']) ? $vimg_row['status'] : 1);
+						if (empty($vimg_status)) {
+							continue;
+						}
+						$row_pid = isset($vimg_row['p']) ? (int)$vimg_row['p'] : (isset($vimg_row['product_id']) ? (int)$vimg_row['product_id'] : 0);
+						if ($row_pid !== $vimg_pid) {
+							continue;
+						}
+						$vimg_sig = isset($vimg_row['s']) ? trim((string)$vimg_row['s']) : (isset($vimg_row['option_value_signature']) ? trim((string)$vimg_row['option_value_signature']) : '');
+						$vimg_image = isset($vimg_row['i']) ? trim((string)$vimg_row['i']) : (isset($vimg_row['image']) ? trim((string)$vimg_row['image']) : '');
+						if ($vimg_image !== '') {
+							$vimg_image = CyberpunksShopVariantImagesStorage::expandImagePathFromStorage($vimg_image, $vimg_pid);
+						}
+						if ($vimg_sig === '' || $vimg_image === '') {
+							continue;
+						}
+						$entry = array(
+							's' => $vimg_sig,
+							'u' => '/' . ltrim($vimg_image, '/')
+						);
+						if (!empty($vimg_row['o']) && is_array($vimg_row['o'])) {
+							$entry['o'] = $vimg_row['o'];
+						}
+						$data['variant_image_mappings'][] = $entry;
+					}
+				}
+			}
+]]></add>
 		</operation>
 	</file>
 

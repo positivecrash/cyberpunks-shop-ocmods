@@ -31,7 +31,7 @@ Library: `system/library/cyberpunks_coupon_combine.php`.
    - `cyberpunks_shop_checkout_hardening`
    - `cyberpunks_shop_checkout_review_data`
    - `cyberpunks_shop_checkout_success_review_data`
-2. Upload `cyberpunks_shop_checkout_1_0_30.ocmod.zip` via **Extensions → Installer**.
+2. Upload `cyberpunks_shop_checkout_1_0_31.ocmod.zip` via **Extensions → Installer**.
 3. **Refresh** modifications.
 4. Enable **Cyberpunks Checkout Facade** under **Extensions → Extensions → Modules** (same module as before — settings keys unchanged).
 

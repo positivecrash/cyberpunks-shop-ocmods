@@ -2,7 +2,7 @@
 <modification>
 	<name>Cyberpunks Shop Product Fields</name>
 	<code>cyberpunks_shop_product_fields</code>
-	<version>1.7.4</version>
+	<version>1.7.5</version>
 	<author>positivecrash</author>
 	<link>https://github.com/positivecrash</link>
 
@@ -145,6 +145,19 @@
 			$this->model_extension_module_cyberpunks_shop_product_fields->registerProductScripts($this->document, $cyberpunks_product_fields_map);
 ]]></add>
 		</operation>
+
+		<!-- LCP preload: after popup/thumb assigned (before price block) -->
+		<operation error="skip">
+			<search trim="false"><![CDATA[			if ($this->customer->isLogged() || !$this->config->get('config_customer_price')) {
+				$data['price'] = $this->currency->format($this->tax->calculate($product_info['price'], $product_info['tax_class_id'], $this->config->get('config_tax')), $this->session->data['currency']);]]></search>
+			<add position="before"><![CDATA[
+			if (!empty($data['popup'])) {
+				$this->registry->set('cyberpunks_lcp_image', $data['popup']);
+			} elseif (!empty($data['thumb'])) {
+				$this->registry->set('cyberpunks_lcp_image', $data['thumb']);
+			}
+]]></add>
+		</operation>
 	</file>
 
 	<file path="catalog/controller/common/header.php">
@@ -153,6 +166,7 @@
 			<add position="after"><![CDATA[
 		$data['cyberpunks_product_fields'] = $this->registry->has('cyberpunks_product_fields') ? (array)$this->registry->get('cyberpunks_product_fields') : array();
 		$data['cyberpunks_3d_scripts_deferred'] = $this->registry->has('cyberpunks_3d_scripts_deferred') ? (array)$this->registry->get('cyberpunks_3d_scripts_deferred') : array();
+		$data['cyberpunks_lcp_image'] = $this->registry->has('cyberpunks_lcp_image') ? (string)$this->registry->get('cyberpunks_lcp_image') : '';
 ]]></add>
 		</operation>
 	</file>

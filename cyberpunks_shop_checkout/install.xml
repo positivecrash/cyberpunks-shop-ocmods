@@ -2,9 +2,9 @@
 <modification>
 	<name>Cyberpunks Shop Checkout</name>
 	<code>cyberpunks_shop_checkout</code>
-	<version>1.0.30</version>
+	<version>1.0.31</version>
 	<author>positivecrash</author>
-	<description>Unified checkout: facade API, hardening, review data for checkout and success pages. Coupon vs sale best-of (no stack).</description>
+	<description>Unified checkout: facade API, hardening, review data for checkout and success pages. Coupon vs sale best-of (no stack). Admin status change is never overridden by coupon/voucher/reward confirm.</description>
 
 	<!-- Coupon + sale: Shopify-style best-of (do not stack). Library uploaded with this package.
 	     OCMOD matches ONE line at a time — keep <search> single-line. -->
@@ -20,6 +20,28 @@
 			}
 		}
 ]]></add>
+		</operation>
+		<!-- Stock confirm() returns Fraud/Canceled when coupon title/uses/status fail — overrides admin Processing. -->
+		<operation error="skip">
+			<search><![CDATA[				return $this->config->get('config_fraud_status_id');]]></search>
+			<add position="replace"><![CDATA[				// Cyberpunks: never rewrite order status from coupon confirm (admin status wins).
+				return;]]></add>
+		</operation>
+	</file>
+
+	<!-- Same fraud rewrite for voucher / reward totals. -->
+	<file path="catalog/model/extension/total/voucher.php">
+		<operation error="skip">
+			<search><![CDATA[				return $this->config->get('config_fraud_status_id');]]></search>
+			<add position="replace"><![CDATA[				// Cyberpunks: never rewrite order status from voucher confirm.
+				return;]]></add>
+		</operation>
+	</file>
+	<file path="catalog/model/extension/total/reward.php">
+		<operation error="skip">
+			<search><![CDATA[			return $this->config->get('config_fraud_status_id');]]></search>
+			<add position="replace"><![CDATA[			// Cyberpunks: never rewrite order status from reward confirm.
+			return;]]></add>
 		</operation>
 	</file>
 

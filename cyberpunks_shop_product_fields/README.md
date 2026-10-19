@@ -65,6 +65,10 @@ Textarea HTML + `[[icon:name]]` shortcodes + `[[option:key]]` for Common Options
 
 ## Changelog
 
+### 1.7.5
+
+- Register `cyberpunks_lcp_image` (product `popup`/`thumb`) for `<link rel="preload" as="image">` in the theme header.
+
 ### 1.7.4
 - `3d_scripts`: deferred until first 3D gallery tab (theme `product-oc.js`); no longer injected into `<head>` on load
 

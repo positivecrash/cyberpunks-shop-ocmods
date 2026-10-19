@@ -9,13 +9,14 @@ Resolve cart item variant image by selected option combination.
 - Sets cart `product.thumb` from the matched variant (keeps themes that only read `thumb` working).
 - Also exposes `product.variant_image` for theme-side priority:
   `variant_image` → `fields.category_image` → `thumb`
+- Product page: `variant_image_mappings` JSON (`#variant-image-mappings`) for the sticky buy-bar live preview (theme `product-oc.js`)
 - Supports **named** signatures (`n:urban-color=green|…`) and legacy numeric id signatures.
 - Admin rows stay compact; Edit options expands the builder on demand.
 - Large catalogs (e.g. Dual ~1.4k rows) are stored as size-safe setting chunks (`mappings_{id}`, `mappings_{id}_c1`, …) so MySQL `TEXT` does not truncate them.
 
 ## Install
 
-1. Upload `cyberpunks_shop_variant_images_1_4_7.ocmod.zip` in Extensions → Installer.
+1. Upload `cyberpunks_shop_variant_images_1_5_0.ocmod.zip` in Extensions → Installer.
 2. Modifications → Refresh.
 3. Extensions → Modules → install/enable **Cyberpunks Variant Images**.
 
