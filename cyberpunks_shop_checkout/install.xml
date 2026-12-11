@@ -2,9 +2,9 @@
 <modification>
 	<name>Cyberpunks Shop Checkout</name>
 	<code>cyberpunks_shop_checkout</code>
-	<version>1.0.31</version>
+	<version>1.0.36</version>
 	<author>positivecrash</author>
-	<description>Unified checkout: facade API, hardening, review data for checkout and success pages. Coupon vs sale best-of (no stack). Admin status change is never overridden by coupon/voucher/reward confirm.</description>
+	<description>Unified checkout: facade API, hardening, review data, coupon confirm safe for admin status, Revolut Pay name/address persist.</description>
 
 	<!-- Coupon + sale: Shopify-style best-of (do not stack). Library uploaded with this package.
 	     OCMOD matches ONE line at a time — keep <search> single-line. -->
@@ -130,11 +130,7 @@
 	<!-- Single-address guest checkout: force payment → shipping immediately before order insert. -->
 	<file path="catalog/controller/checkout/confirm.php">
 		<operation error="skip">
-			<search trim="false"><![CDATA[		if ($this->cart->hasShipping()) {
-			// Validate if shipping address has been set.
-			if (!isset($this->session->data['shipping_address'])) {
-				$redirect = $this->url->link('checkout/checkout', '', true);
-			}]]></search>
+			<search index="0" trim="true"><![CDATA[if ($this->cart->hasShipping()) {]]></search>
 			<add position="before"><![CDATA[
 		// Cyberpunks: one checkout address — always copy payment_address onto shipping_address
 		// before OpenCart builds the order (express quote seeding can leave shipping country-only).
@@ -468,7 +464,7 @@
 					if (
 						strcasecmp($cp_ship_val, 'Express checkout') === 0
 						|| strcasecmp($cp_ship_val, 'City') === 0
-						|| $cp_ship_val === '00000'
+						|| preg_match('/^0+$/', $cp_ship_val)
 					) {
 						continue;
 					}

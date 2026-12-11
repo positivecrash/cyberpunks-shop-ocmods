@@ -31,7 +31,7 @@ Library: `system/library/cyberpunks_coupon_combine.php`.
    - `cyberpunks_shop_checkout_hardening`
    - `cyberpunks_shop_checkout_review_data`
    - `cyberpunks_shop_checkout_success_review_data`
-2. Upload `cyberpunks_shop_checkout_1_0_31.ocmod.zip` via **Extensions → Installer**.
+2. Upload `cyberpunks_shop_checkout_1_0_33.ocmod.zip` via **Extensions → Installer**.
 3. **Refresh** modifications.
 4. Enable **Cyberpunks Checkout Facade** under **Extensions → Extensions → Modules** (same module as before — settings keys unchanged).
 
@@ -75,13 +75,13 @@ Success redirect after payment: `/order-success?orderId=123` (not `index.php?rou
 
 Checkout express UI (theme) uses Revolut **paymentRequest** (Apple Pay / Google Pay) + standalone **Revolut Pay** button. Card stays on the manual form → `/payment` path.
 
-Revolut Pay Fast checkout needs a registered HTTPS synchronous webhook (`fast_checkout.validate_address`) pointing at `express_validate_address`.
+Revolut Pay Fast checkout needs a registered HTTPS synchronous webhook (`fast_checkout.validate_address`) pointing at `express_validate_address`. Since **1.0.33**, `express_params` auto-registers this webhook with Revolut. **1.0.36** keeps email and phone from the checkout form and does not copy the form name, street, or country onto a Revolut Pay order. The country is written only after Revolut sends an address we ship to. No placeholder postcode (`00000` / `000000`) is written. Check `storage/logs` for `webhook_register` / `validate_address [persist]`.
 
 **Local note:** Revolut Pay QR / mobile app checkout cannot complete on `cyber.local`.
 
 **Apple Pay / Google Pay:** Wallet contact uses W3C `addressLine` / `recipient` / `email`. The express flow must not fall back to `express@cyberpunks.shop` placeholders when creating the OpenCart order.
 
-**Revolut Pay:** Fast checkout webhook has shipping address only (no email). After payment, `express_sync_from_revolut` copies `customer` (+ shipping) from the Merchant API into the OC order before confirm.
+**Revolut Pay:** Fast checkout webhook has shipping address only (no email; Merchant API `payments[].payer` is email/phone only). Name comes from `customer.full_name` / `shipping.contact` after pay. Address is written in the webhook (`persistFastCheckoutAddressToOrder` + ship cache); `express_sync_from_revolut` then copies Merchant API fields onto the OC order.
 
 **Apple Pay:** Register the domain once in admin: **Payments → Revolut Apple Pay / Google Pay → Save**.
 

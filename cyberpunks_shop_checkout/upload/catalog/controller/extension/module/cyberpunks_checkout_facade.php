@@ -488,9 +488,12 @@ class ControllerExtensionModuleCyberpunksCheckoutFacade extends Controller {
 				));
 			}
 
+			// Revolut Pay Fast checkout needs a registered synchronous webhook or address never arrives.
+			$webhook = $this->ensureFastCheckoutWebhook();
+
 			$json = array(
 				'enabled'              => true,
-				'facade_version'       => '1.0.21',
+				'facade_version'       => '1.0.36',
 				'public_token'         => $public_key,
 				'mode'                 => $this->config->get('payment_revolut_test') ? 'sandbox' : 'prod',
 				'embed_domain'         => $this->config->get('payment_revolut_test') ? 'sandbox-merchant' : 'merchant',
@@ -506,6 +509,7 @@ class ControllerExtensionModuleCyberpunksCheckoutFacade extends Controller {
 				'customer_email'       => $this->hasRealExpressGuestEmail() ? trim((string)$this->session->data['guest']['email']) : '',
 				'customer_name'        => $this->getExpressGuestDisplayName(),
 				'customer_phone'       => $this->getExpressGuestPhone(),
+				'fast_checkout_webhook'=> !empty($webhook['ok']),
 			);
 		} catch (Throwable $e) {
 			$json = array(
@@ -680,17 +684,37 @@ class ControllerExtensionModuleCyberpunksCheckoutFacade extends Controller {
 				'streetLine2' => $this->pickAddressField($raw, array('street_line_2', 'streetLine2', 'line_2', 'address_line_2')),
 			);
 
+			// Revolut Pay may send recipient name on the address or a sibling contact object.
+			$recipient = $this->pickAddressField($raw, array('name', 'full_name', 'recipient_name', 'recipientName'));
+			if ($recipient === '' && isset($input['contact']) && is_array($input['contact'])) {
+				$recipient = $this->pickAddressField($input['contact'], array('name', 'full_name'));
+			}
+			if ($recipient === '' && isset($input['shipping_contact']) && is_array($input['shipping_contact'])) {
+				$recipient = $this->pickAddressField($input['shipping_contact'], array('name', 'full_name'));
+			}
+			if ($recipient !== '') {
+				$address['name'] = $recipient;
+			}
+
+			$order_ref = !empty($input['order_id']) ? (string)$input['order_id'] : '';
+
 			if (empty($this->session->data['currency'])) {
 				$this->session->data['currency'] = $this->config->get('config_currency');
 			}
 
 			$this->logValidateAddress('incoming', array(
-				'order_id' => isset($input['order_id']) ? $input['order_id'] : null,
+				'order_id' => $order_ref !== '' ? $order_ref : null,
 				'address'  => $address,
 				'raw'      => $raw,
 			));
 
+			// Webhook has no shopper session — rebuild cart from the OC draft so zone/weight quotes work.
+			if ($order_ref !== '') {
+				$this->hydrateCartFromRevolutOrderRef($order_ref);
+			}
+
 			if (!$this->seedExpressQuoteFromWalletAddress(array('address' => $address))) {
+				$this->logValidateAddress('reject_country', $address);
 				$this->json(array('valid' => false, 'delivery_methods' => array()));
 				return;
 			}
@@ -699,8 +723,22 @@ class ControllerExtensionModuleCyberpunksCheckoutFacade extends Controller {
 			$options = $this->buildExpressShippingOptions();
 
 			if (!$options) {
+				$this->logValidateAddress('reject_no_methods', array(
+					'country_id' => isset($this->session->data['shipping_address']['country_id']) ? $this->session->data['shipping_address']['country_id'] : null,
+				));
 				$this->json(array('valid' => false, 'delivery_methods' => array()));
 				return;
+			}
+
+			// Only store the Revolut address when we actually ship there.
+			if ($order_ref !== '' && $this->isUsableWalletStreetAddress($address)) {
+				$this->saveRevolutShipCache($order_ref, $address);
+				$ok = $this->persistFastCheckoutAddressToOrder($order_ref, $address);
+				$this->logValidateAddress('persist', array(
+					'order_id' => $order_ref,
+					'ok'       => $ok ? 'yes' : 'no',
+					'street'   => $address['streetLine1'],
+				));
 			}
 
 			$delivery_methods = array();
@@ -715,13 +753,6 @@ class ControllerExtensionModuleCyberpunksCheckoutFacade extends Controller {
 					'label'       => substr((string)$option['label'], 0, 100),
 					'description' => isset($option['description']) ? substr((string)$option['description'], 0, 1024) : '',
 				);
-			}
-
-			$order_ref = !empty($input['order_id']) ? (string)$input['order_id'] : '';
-			if ($order_ref !== '' && $this->isUsableWalletStreetAddress($address)) {
-				$this->saveRevolutShipCache($order_ref, $address);
-				$ok = $this->persistFastCheckoutAddressToOrder($order_ref, $address);
-				$this->logValidateAddress('persist', array('order_id' => $order_ref, 'ok' => $ok ? 'yes' : 'no', 'street' => $address['streetLine1']));
 			}
 
 			$this->json(array('valid' => true, 'delivery_methods' => $delivery_methods));
@@ -1038,6 +1069,152 @@ class ControllerExtensionModuleCyberpunksCheckoutFacade extends Controller {
 		$logger->write($message);
 	}
 
+	/**
+	 * Register Revolut Pay Fast-checkout address webhook once per URL/mode.
+	 * Uses a clean HTTPS URL (no &amp;language= from SEO rewrites).
+	 *
+	 * @return array{ok:bool,reason:string}
+	 */
+	private function ensureFastCheckoutWebhook() {
+		$result = array('ok' => false, 'reason' => 'unknown');
+		$is_test = (bool)$this->config->get('payment_revolut_test');
+		$mode = $is_test ? 'sandbox' : 'prod';
+
+		$base = defined('HTTPS_SERVER') ? (string)HTTPS_SERVER : '';
+		if ($base === '' && !empty($this->request->server['HTTP_HOST'])) {
+			$base = 'https://' . $this->request->server['HTTP_HOST'] . '/';
+		}
+		$url = rtrim($base, '/') . '/index.php?route=extension/module/cyberpunks_checkout_facade/express_validate_address';
+
+		if (strpos($url, 'https://') !== 0) {
+			$result['reason'] = 'not_https';
+			return $result;
+		}
+
+		$marker = defined('DIR_CACHE') ? (DIR_CACHE . 'cp_fast_checkout_webhook_' . $mode . '.json') : '';
+		if ($marker !== '' && is_file($marker)) {
+			$saved = json_decode((string)@file_get_contents($marker), true);
+			if (is_array($saved) && !empty($saved['ok']) && isset($saved['url']) && $saved['url'] === $url) {
+				return array('ok' => true, 'reason' => 'cached');
+			}
+		}
+
+		$api_key = (string)$this->config->get('payment_revolut_api_key');
+		if ($api_key === '') {
+			$result['reason'] = 'no_api_key';
+			return $result;
+		}
+
+		$file = DIR_SYSTEM . 'library/vendor/revolut/api_request.php';
+		if (!is_file($file)) {
+			$result['reason'] = 'no_api_client';
+			return $result;
+		}
+
+		require_once($file);
+
+		try {
+			$api = new ApiRequest($api_key, $is_test);
+			$res = $api->post('synchronous-webhooks', array(
+				'event_type' => 'fast_checkout.validate_address',
+				'url'        => $url,
+			), true);
+
+			$http = isset($res['http_code']) ? (int)$res['http_code'] : 0;
+			$ok = ($http >= 200 && $http < 300);
+
+			$result['ok'] = $ok;
+			$result['reason'] = $ok ? 'registered' : ('http_' . $http);
+			$result['url'] = $url;
+
+			if ($ok && $marker !== '') {
+				@file_put_contents($marker, json_encode(array(
+					'ok'      => true,
+					'url'     => $url,
+					'updated' => time(),
+				)));
+			}
+
+			$this->logValidateAddress('webhook_register', $result);
+		} catch (Throwable $e) {
+			$result['reason'] = 'exception';
+			$this->logValidateAddress('webhook_register', array('error' => $e->getMessage()));
+		}
+
+		return $result;
+	}
+
+	/**
+	 * Rebuild cart in the webhook request from the OC draft linked to the Revolut order.
+	 */
+	private function hydrateCartFromRevolutOrderRef($revolut_ref) {
+		$revolut_ref = trim((string)$revolut_ref);
+		if ($revolut_ref === '' || !is_file(DIR_APPLICATION . 'model/extension/payment/revolut.php')) {
+			return false;
+		}
+
+		if ($this->cart->hasProducts()) {
+			return true;
+		}
+
+		$this->load->model('extension/payment/revolut');
+		$record = $this->model_extension_payment_revolut->getOrderByRevolutPublicId($revolut_ref);
+		if (empty($record['order_id']) && method_exists($this->model_extension_payment_revolut, 'getOrderByRevolutOrderId')) {
+			$record = $this->model_extension_payment_revolut->getOrderByRevolutOrderId($revolut_ref);
+		}
+		if (empty($record['order_id'])) {
+			return false;
+		}
+
+		$this->load->model('checkout/order');
+		$order = $this->model_checkout_order->getOrder((int)$record['order_id']);
+		if (!$order) {
+			return false;
+		}
+
+		if (!empty($order['currency_code'])) {
+			$this->session->data['currency'] = $order['currency_code'];
+		}
+
+		$products = $this->model_checkout_order->getOrderProducts((int)$record['order_id']);
+		if (!$products) {
+			return false;
+		}
+
+		$this->cart->clear();
+
+		foreach ($products as $product) {
+			$option = array();
+			$order_options = $this->model_checkout_order->getOrderOptions((int)$record['order_id'], (int)$product['order_product_id']);
+			foreach ($order_options as $order_option) {
+				$type = isset($order_option['type']) ? $order_option['type'] : '';
+				if ($type === 'select' || $type === 'radio' || $type === 'image') {
+					$option[(int)$order_option['product_option_id']] = (int)$order_option['product_option_value_id'];
+				} elseif ($type === 'checkbox') {
+					if (!isset($option[(int)$order_option['product_option_id']])) {
+						$option[(int)$order_option['product_option_id']] = array();
+					}
+					$option[(int)$order_option['product_option_id']][] = (int)$order_option['product_option_value_id'];
+				} else {
+					$option[(int)$order_option['product_option_id']] = $order_option['value'];
+				}
+			}
+			$this->cart->add((int)$product['product_id'], (int)$product['quantity'], $option);
+		}
+
+		if (!empty($order['shipping_code'])) {
+			$this->rebuildShippingMethodsSession();
+			$this->tryRestoreShippingMethod((string)$order['shipping_code']);
+		}
+
+		$this->logValidateAddress('hydrate_cart', array(
+			'order_id' => (int)$record['order_id'],
+			'products' => count($products),
+		));
+
+		return $this->cart->hasProducts();
+	}
+
 	public function express_shipping() {
 		$json = array('status' => 'fail');
 
@@ -1133,8 +1310,12 @@ class ControllerExtensionModuleCyberpunksCheckoutFacade extends Controller {
 		}
 
 		$input = $this->getJsonInput();
+		$revolut_pay = !empty($input['revolut_pay']);
+		if ($revolut_pay) {
+			unset($input['revolut_pay']);
+		}
 
-		// Apple / Google Pay: full wallet payload. Revolut Pay: empty body (address comes later via webhook).
+		// Apple / Google Pay: full wallet payload. Revolut Pay: address comes later from Revolut, not this form.
 		if ($input) {
 			$input = $this->mergeGuestContactIntoWalletInput($input);
 			$applied = $this->applyExpressWalletPayload($input);
@@ -1184,12 +1365,17 @@ class ControllerExtensionModuleCyberpunksCheckoutFacade extends Controller {
 
 		unset($this->session->data['revolut_order_id']);
 
-		foreach (array('payment_address', 'shipping_address') as $key) {
-			if (empty($this->session->data[$key]) || !is_array($this->session->data[$key])) {
-				continue;
-			}
-			if (empty($this->session->data[$key]['firstname']) && !empty($this->session->data['guest']['firstname'])) {
-				$this->session->data[$key]['firstname'] = $this->session->data['guest']['firstname'];
+		if ($revolut_pay) {
+			// Email and phone stay on the guest. Name and street must come from Revolut afterwards.
+			$this->stripExpressFormIdentityForRevolutPay();
+		} else {
+			foreach (array('payment_address', 'shipping_address') as $key) {
+				if (empty($this->session->data[$key]) || !is_array($this->session->data[$key])) {
+					continue;
+				}
+				if (empty($this->session->data[$key]['firstname']) && !empty($this->session->data['guest']['firstname'])) {
+					$this->session->data[$key]['firstname'] = $this->session->data['guest']['firstname'];
+				}
 			}
 		}
 
@@ -1203,6 +1389,29 @@ class ControllerExtensionModuleCyberpunksCheckoutFacade extends Controller {
 		$json['order_id'] = (int)$this->session->data['order_id'];
 		$json['amount_minor'] = $this->getOrderTotalMinor();
 		$this->json($json);
+	}
+
+	/**
+	 * Revolut Pay draft: drop form name, street and country so confirm cannot store them.
+	 * Shipping method is already chosen. Email and phone stay on the guest.
+	 * Country on the order is written later from the Revolut address webhook.
+	 */
+	private function stripExpressFormIdentityForRevolutPay() {
+		if (!empty($this->session->data['guest']) && is_array($this->session->data['guest'])) {
+			$this->session->data['guest']['firstname'] = '';
+			$this->session->data['guest']['lastname'] = '';
+		}
+
+		foreach (array('payment_address', 'shipping_address') as $key) {
+			if (empty($this->session->data[$key]) || !is_array($this->session->data[$key])) {
+				continue;
+			}
+			foreach (array('firstname', 'lastname', 'company', 'address_1', 'address_2', 'city', 'postcode', 'country', 'zone', 'zone_code', 'iso_code_2', 'iso_code_3', 'address_format') as $field) {
+				$this->session->data[$key][$field] = '';
+			}
+			$this->session->data[$key]['country_id'] = 0;
+			$this->session->data[$key]['zone_id'] = 0;
+		}
 	}
 
 	/**
@@ -1243,6 +1452,8 @@ class ControllerExtensionModuleCyberpunksCheckoutFacade extends Controller {
 		$json['success'] = true;
 		$json['order_id'] = $oc_order_id;
 		$json['sync_source'] = isset($result['source']) ? $result['source'] : 'none';
+		$json['sync_street'] = !empty($result['street']);
+		$json['sync_name'] = !empty($result['name']);
 		$this->json($json);
 	}
 
@@ -1280,7 +1491,57 @@ class ControllerExtensionModuleCyberpunksCheckoutFacade extends Controller {
 		if ($safe === '' || !defined('DIR_CACHE') || !$address) {
 			return false;
 		}
-		return (bool)@file_put_contents(DIR_CACHE . 'cp_revolut_ship_' . $safe . '.json', json_encode($address));
+
+		// Normalize both camelCase + snake_case so Merchant sync loadShipCache never misses.
+		$normalized = $address;
+		$street_1 = $this->expressStreetLine($address, 0);
+		$street_2 = $this->expressStreetLine($address, 1);
+		$city = $this->pickAddressField($address, array('city', 'locality'));
+		$postcode = $this->pickAddressField($address, array('postcode', 'postalCode', 'zip'));
+		if (preg_match('/^0+$/', $postcode)) {
+			$postcode = '';
+		}
+		$region = $this->pickAddressField($address, array('region', 'administrativeArea', 'state'));
+		$country = $this->pickAddressField($address, array('countryCode', 'country_code', 'country'));
+		$name = $this->pickAddressField($address, array('name', 'full_name', 'recipient_name', 'recipientName'));
+
+		$normalized['streetLine1'] = $street_1;
+		$normalized['street_line_1'] = $street_1;
+		$normalized['streetLine2'] = $street_2;
+		$normalized['street_line_2'] = $street_2;
+		$normalized['city'] = $city;
+		$normalized['postcode'] = $postcode;
+		$normalized['region'] = $region;
+		$normalized['countryCode'] = $country;
+		$normalized['country_code'] = $country;
+		if ($name !== '') {
+			$normalized['name'] = $name;
+		}
+
+		$ok = (bool)@file_put_contents(DIR_CACHE . 'cp_revolut_ship_' . $safe . '.json', json_encode($normalized));
+
+		// Also mirror under public token / revolut_id when we can resolve the pair.
+		if ($ok && is_file(DIR_APPLICATION . 'model/extension/payment/revolut.php')) {
+			$this->load->model('extension/payment/revolut');
+			$record = $this->model_extension_payment_revolut->getOrderByRevolutPublicId($ref);
+			if (empty($record['order_id']) && method_exists($this->model_extension_payment_revolut, 'getOrderByRevolutOrderId')) {
+				$record = $this->model_extension_payment_revolut->getOrderByRevolutOrderId($ref);
+			}
+			if (!empty($record['revolut_id'])) {
+				$alt = preg_replace('/[^a-zA-Z0-9_-]/', '', (string)$record['revolut_id']);
+				if ($alt !== '' && $alt !== $safe) {
+					@file_put_contents(DIR_CACHE . 'cp_revolut_ship_' . $alt . '.json', json_encode($normalized));
+				}
+			}
+			if (!empty($record['revolut_public_id'])) {
+				$alt = preg_replace('/[^a-zA-Z0-9_-]/', '', (string)$record['revolut_public_id']);
+				if ($alt !== '' && $alt !== $safe) {
+					@file_put_contents(DIR_CACHE . 'cp_revolut_ship_' . $alt . '.json', json_encode($normalized));
+				}
+			}
+		}
+
+		return $ok;
 	}
 
 	private function loadRevolutShipCache($ref) {
@@ -1336,7 +1597,19 @@ class ControllerExtensionModuleCyberpunksCheckoutFacade extends Controller {
 		$street_1 = $this->expressStreetLine($wallet_address, 0);
 		$street_2 = $this->expressStreetLine($wallet_address, 1);
 		$city = $this->pickAddressField($wallet_address, array('city', 'locality'));
+		if (strcasecmp($street_1, 'Express checkout') === 0) {
+			$street_1 = '';
+		}
+		if (strcasecmp($city, 'City') === 0) {
+			$city = '';
+		}
+		if ($street_1 === '') {
+			return false;
+		}
 		$postcode = $this->pickAddressField($wallet_address, array('postcode', 'postalCode', 'zip'));
+		if (preg_match('/^0+$/', $postcode)) {
+			$postcode = '';
+		}
 		$region = $this->pickAddressField($wallet_address, array('region', 'administrativeArea', 'state'));
 		$zone_id = $this->resolveZoneId((int)$country_info['country_id'], $region);
 		$zone_name = $region;
@@ -1349,44 +1622,50 @@ class ControllerExtensionModuleCyberpunksCheckoutFacade extends Controller {
 			}
 		}
 
-		$this->load->model('checkout/order');
-		$existing = $this->model_checkout_order->getOrder((int)$record['order_id']);
-		$firstname = $existing ? $this->sanitizeExpressValue(isset($existing['firstname']) ? $existing['firstname'] : '') : '';
-		$lastname = $existing ? $this->sanitizeExpressValue(isset($existing['lastname']) ? $existing['lastname'] : '') : '';
-		if ($firstname === '' || strcasecmp($firstname, 'Guest') === 0 || strcasecmp($firstname, 'Customer') === 0) {
-			$firstname = '';
-		}
-		if ($lastname === '' || strcasecmp($lastname, 'Customer') === 0) {
-			$lastname = '';
+		$firstname = '';
+		$lastname = '';
+		$recipient = $this->sanitizeExpressValue($this->pickAddressField($wallet_address, array('name', 'full_name', 'recipient_name', 'recipientName')));
+		if ($recipient !== '' && strcasecmp($recipient, 'Guest') !== 0 && strcasecmp($recipient, 'Customer') !== 0 && strcasecmp($recipient, 'Guest Customer') !== 0) {
+			$parts = preg_split('/\s+/', $recipient, 2);
+			$firstname = isset($parts[0]) ? $parts[0] : '';
+			$lastname = isset($parts[1]) ? $parts[1] : '';
 		}
 
 		$oc_order_id = (int)$record['order_id'];
+		$set = array(
+			"payment_address_1 = '" . $this->db->escape($street_1) . "'",
+			"payment_address_2 = '" . $this->db->escape($street_2) . "'",
+			"payment_city = '" . $this->db->escape($city) . "'",
+			"payment_postcode = '" . $this->db->escape($postcode) . "'",
+			"payment_country = '" . $this->db->escape($country_info['name']) . "'",
+			"payment_country_id = '" . (int)$country_info['country_id'] . "'",
+			"payment_zone = '" . $this->db->escape($zone_name) . "'",
+			"payment_zone_id = '" . (int)$zone_id . "'",
+			"payment_address_format = '" . $this->db->escape($country_info['address_format']) . "'",
+			"shipping_address_1 = '" . $this->db->escape($street_1) . "'",
+			"shipping_address_2 = '" . $this->db->escape($street_2) . "'",
+			"shipping_city = '" . $this->db->escape($city) . "'",
+			"shipping_postcode = '" . $this->db->escape($postcode) . "'",
+			"shipping_country = '" . $this->db->escape($country_info['name']) . "'",
+			"shipping_country_id = '" . (int)$country_info['country_id'] . "'",
+			"shipping_zone = '" . $this->db->escape($zone_name) . "'",
+			"shipping_zone_id = '" . (int)$zone_id . "'",
+			"shipping_address_format = '" . $this->db->escape($country_info['address_format']) . "'",
+			"date_modified = NOW()",
+		);
+
+		// Never overwrite real names with empty strings (wiped customer column in admin).
+		if ($firstname !== '' || $lastname !== '') {
+			$set[] = "firstname = '" . $this->db->escape($firstname) . "'";
+			$set[] = "lastname = '" . $this->db->escape($lastname) . "'";
+			$set[] = "payment_firstname = '" . $this->db->escape($firstname) . "'";
+			$set[] = "payment_lastname = '" . $this->db->escape($lastname) . "'";
+			$set[] = "shipping_firstname = '" . $this->db->escape($firstname) . "'";
+			$set[] = "shipping_lastname = '" . $this->db->escape($lastname) . "'";
+		}
+
 		$this->db->query(
-			"UPDATE `" . DB_PREFIX . "order` SET
-				payment_firstname = '" . $this->db->escape($firstname) . "',
-				payment_lastname = '" . $this->db->escape($lastname) . "',
-				payment_address_1 = '" . $this->db->escape($street_1) . "',
-				payment_address_2 = '" . $this->db->escape($street_2) . "',
-				payment_city = '" . $this->db->escape($city) . "',
-				payment_postcode = '" . $this->db->escape($postcode) . "',
-				payment_country = '" . $this->db->escape($country_info['name']) . "',
-				payment_country_id = '" . (int)$country_info['country_id'] . "',
-				payment_zone = '" . $this->db->escape($zone_name) . "',
-				payment_zone_id = '" . (int)$zone_id . "',
-				payment_address_format = '" . $this->db->escape($country_info['address_format']) . "',
-				shipping_firstname = '" . $this->db->escape($firstname) . "',
-				shipping_lastname = '" . $this->db->escape($lastname) . "',
-				shipping_address_1 = '" . $this->db->escape($street_1) . "',
-				shipping_address_2 = '" . $this->db->escape($street_2) . "',
-				shipping_city = '" . $this->db->escape($city) . "',
-				shipping_postcode = '" . $this->db->escape($postcode) . "',
-				shipping_country = '" . $this->db->escape($country_info['name']) . "',
-				shipping_country_id = '" . (int)$country_info['country_id'] . "',
-				shipping_zone = '" . $this->db->escape($zone_name) . "',
-				shipping_zone_id = '" . (int)$zone_id . "',
-				shipping_address_format = '" . $this->db->escape($country_info['address_format']) . "',
-				date_modified = NOW()
-			WHERE order_id = '" . (int)$oc_order_id . "'"
+			"UPDATE `" . DB_PREFIX . "order` SET " . implode(', ', $set) . " WHERE order_id = '" . (int)$oc_order_id . "'"
 		);
 
 		return true;
@@ -2719,6 +2998,58 @@ class ControllerExtensionModuleCyberpunksCheckoutFacade extends Controller {
 
 		$shipping_method = !empty($this->session->data['shipping_method']['title']) ? (string)$this->session->data['shipping_method']['title'] : '';
 		$shipping_code = !empty($this->session->data['shipping_method']['code']) ? (string)$this->session->data['shipping_method']['code'] : '';
+
+		// Never wipe street/name already written by Fast-checkout webhook with country-only session seeds.
+		$this->load->model('checkout/order');
+		$existing = $this->model_checkout_order->getOrder($order_id);
+		if ($existing) {
+			if ($firstname === '' && !empty($existing['firstname'])) {
+				$firstname = $this->sanitizeExpressValue($existing['firstname']);
+			}
+			if ($lastname === '' && !empty($existing['lastname'])) {
+				$lastname = $this->sanitizeExpressValue($existing['lastname']);
+			}
+			if ($email === '' && !empty($existing['email'])) {
+				$email = $this->sanitizeExpressValue($existing['email']);
+			}
+			if ($telephone === '' && !empty($existing['telephone'])) {
+				$telephone = $this->sanitizeExpressValue($existing['telephone']);
+			}
+			if ($this->isJunkExpressAddress($payment) && !empty($existing['payment_address_1'])) {
+				$payment = array(
+					'company'        => isset($existing['payment_company']) ? $existing['payment_company'] : '',
+					'address_1'      => $existing['payment_address_1'],
+					'address_2'      => isset($existing['payment_address_2']) ? $existing['payment_address_2'] : '',
+					'city'           => isset($existing['payment_city']) ? $existing['payment_city'] : '',
+					'postcode'       => isset($existing['payment_postcode']) ? $existing['payment_postcode'] : '',
+					'country'        => isset($existing['payment_country']) ? $existing['payment_country'] : '',
+					'country_id'     => isset($existing['payment_country_id']) ? $existing['payment_country_id'] : 0,
+					'zone'           => isset($existing['payment_zone']) ? $existing['payment_zone'] : '',
+					'zone_id'        => isset($existing['payment_zone_id']) ? $existing['payment_zone_id'] : 0,
+					'address_format' => isset($existing['payment_address_format']) ? $existing['payment_address_format'] : '',
+				);
+			}
+			if ($this->isJunkExpressAddress($shipping) && !empty($existing['shipping_address_1'])) {
+				$shipping = array(
+					'company'        => isset($existing['shipping_company']) ? $existing['shipping_company'] : '',
+					'address_1'      => $existing['shipping_address_1'],
+					'address_2'      => isset($existing['shipping_address_2']) ? $existing['shipping_address_2'] : '',
+					'city'           => isset($existing['shipping_city']) ? $existing['shipping_city'] : '',
+					'postcode'       => isset($existing['shipping_postcode']) ? $existing['shipping_postcode'] : '',
+					'country'        => isset($existing['shipping_country']) ? $existing['shipping_country'] : '',
+					'country_id'     => isset($existing['shipping_country_id']) ? $existing['shipping_country_id'] : 0,
+					'zone'           => isset($existing['shipping_zone']) ? $existing['shipping_zone'] : '',
+					'zone_id'        => isset($existing['shipping_zone_id']) ? $existing['shipping_zone_id'] : 0,
+					'address_format' => isset($existing['shipping_address_format']) ? $existing['shipping_address_format'] : '',
+				);
+			}
+			if ($shipping_method === '' && !empty($existing['shipping_method'])) {
+				$shipping_method = (string)$existing['shipping_method'];
+			}
+			if ($shipping_code === '' && !empty($existing['shipping_code'])) {
+				$shipping_code = (string)$existing['shipping_code'];
+			}
+		}
 
 		$this->db->query(
 			"UPDATE `" . DB_PREFIX . "order` SET

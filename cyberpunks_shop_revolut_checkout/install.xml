@@ -2,82 +2,32 @@
 <modification>
 	<name>Cyberpunks Shop Revolut Checkout</name>
 	<code>cyberpunks_shop_revolut_checkout</code>
-	<version>1.2.18</version>
+	<version>1.2.22</version>
 	<author>positivecrash</author>
 	<description>Card field on /payment, soft appRedirection, reliable finalize; sync name/shipping/phone/label; do not let stock force Revolut Pay.</description>
 
-	<!-- Mobile return URL on Merchant order create -->
 	<file path="catalog/controller/extension/payment/revolut.php">
+		<!-- Mobile return URL on Merchant order create -->
 		<operation error="skip">
-			<search><![CDATA[            'capture_mode' => $order_capture_mode
-        ]; ]]></search>
-			<add position="replace"><![CDATA[            'capture_mode' => $order_capture_mode,
-            'redirect_url' => $this->url->link('extension/payment/revolut/appRedirection', '', true)
-        ]; ]]></add>
+			<search><![CDATA['capture_mode' => $order_capture_mode]]></search>
+			<add position="replace"><![CDATA['capture_mode' => $order_capture_mode,
+            'redirect_url' => $this->url->link('extension/payment/revolut/appRedirection', '', true)]]></add>
 		</operation>
 
 		<!-- Charge in the customer's currency (OC stores total in default currency). -->
 		<operation error="skip">
-			<search><![CDATA[        $total = $order_info['total']; 
-        $currency = $order_info['currency_code']; 
-        $billing = $this->getBillingDetails();]]></search>
-			<add position="replace"><![CDATA[        $currency = $order_info['currency_code'];
-        $currency_value = isset($order_info['currency_value']) ? (float)$order_info['currency_value'] : 1.0;
+			<search index="0"><![CDATA[$total = $order_info['total'];]]></search>
+			<add position="replace"><![CDATA[$currency_value = isset($order_info['currency_value']) ? (float)$order_info['currency_value'] : 1.0;
         if ($currency_value <= 0) {
             $currency_value = 1.0;
         }
-        $total = (float)$order_info['total'] * $currency_value;
-        $billing = $this->getBillingDetails();]]></add>
+        $total = (float)$order_info['total'] * $currency_value;]]></add>
 		</operation>
 
 		<!-- Cancel / fail from Revolut Pay must not dump users on the stock white error page. -->
 		<operation error="skip">
-			<search><![CDATA[    public function appRedirection()
-    {
-
-        if(isset($this->request->get['_rp_dos'])){
-            return $this->response->redirect($this->url->link('checkout/checkout'));
-        }
-
-        if (isset($this->request->get['_rp_fr'])) {
-            $error_message = $this->request->get['_rp_fr'];
-            $this->displayError($error_message);
-            return;
-        }
-
-        $publicId = isset($this->request->get['_rp_oid']) ? $this->request->get['_rp_oid'] : null;
-
-        if (!$publicId) {
-            return $this->displayError("public_id was not passed");
-        }
-
-        $this->load->model('extension/payment/revolut');
-        $order_record = $this->model_extension_payment_revolut->getOrderByRevolutPublicId($publicId);
-        
-        if (!$order_record || empty($order_record['revolut_id']) || empty($order_record['order_id'])) {
-            $this->log->write("appRedirection: oc order not found in db");
-            return $this->displayError("Payment record not found");
-        }
-
-        $oc_order_id = $order_record['order_id'];
-        $revolut_order_id = $order_record['revolut_id'];
-        
-        $this->load->model('checkout/order');
-        if (!$this->model_checkout_order->getOrder($oc_order_id)) {
-            $this->log->write("appRedirection: Missing order info for OC order ID: {$oc_order_id} / Revolut order ID: {$revolut_order_id}");
-            return $this->displayError("Missing order info");
-        }
-
-        $processResult = $this->processOrder($revolut_order_id, $oc_order_id);
-
-        if (isset($processResult['success']) && $processResult['success']) {
-            return $this->response->redirect($processResult['redirect']);
-        }
-
-        $error = isset($processResult['error'] ) ? $processResult['error']  : "Something went wrong";
-        $this->displayError($error);
-    }]]></search>
-			<add position="replace"><![CDATA[    public function appRedirection()
+			<search regex="true"><![CDATA[~    public function appRedirection\(\)\s*\{[\s\S]*?\$this->displayError\(\$error\);\s*\}~]]></search>
+			<add><![CDATA[    public function appRedirection()
     {
         $checkout = $this->url->link('checkout/checkout', '', true);
 
@@ -121,33 +71,15 @@
             return $this->response->redirect($processResult['redirect']);
         }
 
-		$this->log->write('appRedirection processOrder fail: ' . (isset($processResult['error']) ? $processResult['error'] : 'unknown'));
+        $this->log->write('appRedirection processOrder fail: ' . (isset($processResult['error']) ? $processResult['error'] : 'unknown'));
         return $this->response->redirect($checkout);
     }]]></add>
 		</operation>
 
-		<!-- Stock plugin ignores addOrderHistory failures and always redirects to success → Missing Orders + no email. -->
+		<!-- Sync Revolut customer/shipping BEFORE status/mail; retry lock; reliable redirect. -->
 		<operation error="skip">
-			<search><![CDATA[    private function finalizeOrder($oc_order_id, $revolut_order_id, $order_status_id, $comment)
-    {
-        $this->addOrderHistory(
-            $oc_order_id,
-            $order_status_id,
-            $comment
-        );
-
-        try {
-            $this->updateMethodTitle($oc_order_id);
-        } catch (Exception $e) {
-            $this->log->write("finalizeOrder: Unable to update order details for Revolut order ID: {$revolut_order_id}. Error: {$e->getMessage()}");
-        }
-
-        return [
-            'success' => true,
-            'redirect' => $this->url->link('checkout/success&orderId='. $oc_order_id, '' )
-        ];
-    }]]></search>
-			<add position="replace"><![CDATA[    private function finalizeOrder($oc_order_id, $revolut_order_id, $order_status_id, $comment)
+			<search regex="true"><![CDATA[~    private function finalizeOrder\(\$oc_order_id, \$revolut_order_id, \$order_status_id, \$comment\)\s*\{[\s\S]*?'redirect'\s*=>\s*\$this->url->link\('checkout/success&orderId='\s*\.\s*\$oc_order_id,\s*''\s*\)\s*\];\s*\}~]]></search>
+			<add><![CDATA[    private function finalizeOrder($oc_order_id, $revolut_order_id, $order_status_id, $comment)
     {
         $oc_order_id = (int)$oc_order_id;
         $order_status_id = (int)$order_status_id;
@@ -216,14 +148,13 @@
 
 		<!-- Notify customer on status change (first 0→>0 mail also needs a real order email). -->
 		<operation error="skip">
-			<search><![CDATA[                $this->model_checkout_order->addOrderHistory($oc_order_id, $order_status_id, $comment);]]></search>
-			<add position="replace"><![CDATA[                $this->model_checkout_order->addOrderHistory($oc_order_id, $order_status_id, $comment, true);]]></add>
+			<search><![CDATA[$this->model_checkout_order->addOrderHistory($oc_order_id, $order_status_id, $comment);]]></search>
+			<add position="replace"><![CDATA[$this->model_checkout_order->addOrderHistory($oc_order_id, $order_status_id, $comment, true);]]></add>
 		</operation>
 
 		<!-- Revolut Pay can already be "completed" when the browser confirms — stock only accepts "authorised". -->
-		<!-- Single-line search: OC3 OCMOD matches line-by-line; multi-line blocks above never apply. -->
 		<operation error="skip">
-			<search><![CDATA[        if ($state !== 'authorised') {]]></search>
+			<search><![CDATA[if ($state !== 'authorised') {]]></search>
 			<add position="before"><![CDATA[        if ($state === 'completed') {
             $comment = "Revolut Payment Gateway - Order Payment Completed. Transaction ID: {$revolut_order_id}";
             return $this->finalizeOrder($oc_order_id, $revolut_order_id, $this->config->get('payment_revolut_completed_status_id'), $comment);
@@ -232,60 +163,21 @@
 ]]></add>
 		</operation>
 		<operation error="skip">
-			<search><![CDATA[            $this->log->write("processOrder: Expected state 'authorised', got {$state} for Revolut order ID: {$revolut_order_id}");]]></search>
-			<add position="replace"><![CDATA[            $this->log->write("processOrder: Expected state 'authorised' or 'completed', got {$state} for Revolut order ID: {$revolut_order_id}");]]></add>
-		</operation>
-
-		<!-- Legacy multi-line block (no-op on OC3 refresh — kept for reference). -->
-		<operation error="skip">
-			<search><![CDATA[        $order = $this->fetchRevolutOrder($revolut_order_id);
-        $state = isset($order['state']) ? strtolower($order['state']) : null;
-        if ($state !== 'authorised') {
-            $this->log->write("processOrder: Expected state 'authorised', got {$state} for Revolut order ID: {$revolut_order_id}");
-            return ['success' => false, 'error' => 'Order is not in authorised state.'];
-        }
-
-        // Manual capture mode
-        if ($this->config->get('payment_revolut_capture_mode') === 'MANUAL') {
-            $comment = "Revolut Payment Gateway - Order Payment Authorised. Transaction ID: {$revolut_order_id}";
-            return $this->finalizeOrder($oc_order_id, $revolut_order_id, $this->config->get('payment_revolut_authorised_status_id'), $comment);
-        }]]></search>
-			<add position="replace"><![CDATA[        $order = $this->fetchRevolutOrder($revolut_order_id);
-        $state = isset($order['state']) ? strtolower($order['state']) : null;
-
-        if ($state === 'completed') {
-            $comment = "Revolut Payment Gateway - Order Payment Completed. Transaction ID: {$revolut_order_id}";
-            return $this->finalizeOrder($oc_order_id, $revolut_order_id, $this->config->get('payment_revolut_completed_status_id'), $comment);
-        }
-
-        if ($state !== 'authorised') {
-            $this->log->write("processOrder: Expected state 'authorised' or 'completed', got {$state} for Revolut order ID: {$revolut_order_id}");
-            return array('success' => false, 'error' => 'Order is not in authorised state.');
-        }
-
-        // Manual capture mode
-        if ($this->config->get('payment_revolut_capture_mode') === 'MANUAL') {
-            $comment = "Revolut Payment Gateway - Order Payment Authorised. Transaction ID: {$revolut_order_id}";
-            return $this->finalizeOrder($oc_order_id, $revolut_order_id, $this->config->get('payment_revolut_authorised_status_id'), $comment);
-        }]]></add>
+			<search><![CDATA[$this->log->write("processOrder: Expected state 'authorised', got {$state} for Revolut order ID: {$revolut_order_id}");]]></search>
+			<add position="replace"><![CDATA[$this->log->write("processOrder: Expected state 'authorised' or 'completed', got {$state} for Revolut order ID: {$revolut_order_id}");]]></add>
 		</operation>
 
 		<!-- Stock always writes "Revolut Pay" and wipes the real label. Do not write — sync sets Google/Apple/Card when API has type. -->
 		<operation error="skip">
-			<search><![CDATA[        $this->model_extension_payment_revolut->updatePaymentMethodName($oc_order_id, $payment_title);]]></search>
-			<add position="replace"><![CDATA[        // Cyberpunks: leave payment_method alone (sync writes Google Pay / Apple Pay / …).
+			<search><![CDATA[$this->model_extension_payment_revolut->updatePaymentMethodName($oc_order_id, $payment_title);]]></search>
+			<add position="replace"><![CDATA[// Cyberpunks: leave payment_method alone (sync writes Google Pay / Apple Pay / …).
         // $this->model_extension_payment_revolut->updatePaymentMethodName($oc_order_id, $payment_title);]]></add>
 		</operation>
 
 		<!-- Do not push OC quote placeholders ("Express checkout" / "City" / "00000") to Revolut. -->
 		<operation error="skip">
-			<search><![CDATA[        if (empty($street_line_1) || empty($post_code) || empty($city) || empty($country)) {
-            return [];
-        }]]></search>
-			<add position="replace"><![CDATA[        if (empty($street_line_1) || empty($post_code) || empty($city) || empty($country)) {
-            return [];
-        }
-        if (
+			<search><![CDATA[if (empty($street_line_1) || empty($post_code) || empty($city) || empty($country)) {]]></search>
+			<add position="before"><![CDATA[        if (
             strcasecmp((string)$street_line_1, 'Express checkout') === 0
             || strcasecmp((string)$city, 'City') === 0
             || (string)$post_code === '00000'
@@ -293,7 +185,8 @@
             || strcasecmp((string)$city, 'undefined') === 0
         ) {
             return [];
-        }]]></add>
+        }
+]]></add>
 		</operation>
 
 		<!-- Stock Revolut builds success URL inside route name → index.php?route=checkout/success&orderId=… instead of SEO. -->
@@ -311,5 +204,5 @@
 			<search><![CDATA[$comment = "Revolut Payment Gateway - Order Payment {$event}. Transaction ID: {$revolut_id}";]]></search>
 			<add position="replace"><![CDATA[$comment = "Revolut Payment Gateway - Order Payment Completed. Transaction ID: {$revolut_id}";]]></add>
 		</operation>
-	</file> 
+	</file>
 </modification>
