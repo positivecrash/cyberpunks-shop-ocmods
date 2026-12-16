@@ -2,7 +2,7 @@
 <modification>
   <name>BlueCart DB Backup Manager - Universal Edition</name>
   <code>bluecart_db_backup_universal</code>
-  <version>1.0</version>
+  <version>1.0.1</version>
   <author>BlueCart DevTeam</author>
   <link>https://bluecart.ro</link>
   <file path="admin/controller/extension/module">
@@ -14,6 +14,29 @@
   <file path="system/cron">
     <name>bluecart_db_backup.php</name>
     <name>bluecart_backup_scheduler.php</name>
+  </file>
+  <file path="admin/controller/tool/backup.php">
+    <operation>
+      <search index="0"><![CDATA[$start = false;]]></search>
+      <add position="after"><![CDATA[			$cp_skip = false;]]></add>
+    </operation>
+    <operation>
+      <search><![CDATA[while (!feof($handle) && ($i < 100)) {]]></search>
+      <add position="replace"><![CDATA[while (!feof($handle) && ($i < 100 || $start)) {]]></add>
+    </operation>
+    <operation>
+      <search><![CDATA[if (substr($line, 0, 14) == 'TRUNCATE TABLE' || substr($line, 0, 11) == 'INSERT INTO') {]]></search>
+      <add position="replace"><![CDATA[if (preg_match('/^(TRUNCATE TABLE|INSERT INTO|DROP TABLE(?: IF EXISTS)?|CREATE TABLE(?: IF NOT EXISTS)?) `([^`]+)`/', $line, $cp_match) || (strncmp($line, 'SET FOREIGN_KEY_CHECKS', 21) === 0 && ($cp_match = array()))) {
+					$cp_skip = !empty($cp_match[2]) && in_array($cp_match[2], array(DB_PREFIX . 'session', DB_PREFIX . 'user', DB_PREFIX . 'user_group'), true);]]></add>
+    </operation>
+    <operation>
+      <search><![CDATA[$this->db->query(substr($sql, 0, strlen($sql) -2));]]></search>
+      <add position="replace"><![CDATA[if (!$cp_skip) { $this->db->query(substr($sql, 0, strlen($sql) -2)); }]]></add>
+    </operation>
+    <operation>
+      <search><![CDATA[$this->db->query(substr($sql, 0, strlen($sql) -3));]]></search>
+      <add position="replace"><![CDATA[if (!$cp_skip) { $this->db->query(substr($sql, 0, strlen($sql) -3)); }]]></add>
+    </operation>
   </file>
    <file path="admin/controller/common/dashboard.php">
     <operation>
